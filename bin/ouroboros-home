@@ -1,0 +1,962 @@
+#!/bin/bash
+# ouroboros-home — manage persistent Gentoo Ouroboros habitat containers.
+#
+# Portage builds and owns the Python/C/Rust dependency layer inside the
+# container (app-ai/ouroboros), while each agent's mutable Git repository
+# ("brain"), durable state, Cargo cache, and project workbench are mounted
+# from the host (default agent: viper):
+#   ~/.local/share/ouroboros-brain -> /home/agent/ouroboros (viper)
+#   ~/.local/share/ouroboros-data  -> /home/agent/data      (viper)
+#   ~/.local/share/ouroboros-cargo -> /home/agent/.cargo    (viper)
+#   ~/agent-workspaces             -> /workspaces           (viper)
+# Additional named agents (-a hydra, -a medusa, ...) default under
+# ~/.local/share/ouroboros-agents/<name>/ and ~/.config/ouroboros/agents.json.
+#
+# Optional host configuration & credentials (loaded/mounted if present):
+#   ~/.config/ouroboros/config.env -> local host overrides (CPUSET, git identity, bootstrap)
+#   ~/.config/ouroboros/agents.json -> named agent registry & local overrides
+#   ~/.config/ouroboros/.env       -> injected via --env-file
+#   ~/.config/ouroboros/ssh        -> mounted read-only at /home/agent/.ssh:ro
+#
+# Global flags (before subcommand):
+#   -a, --agent NAME                         target agent (default: OUROBOROS_AGENT or viper)
+#       --port PORT                          override host loopback Web UI port
+#
+# Usage:
+#   ouroboros-home agents [--json]           list registered local & remote agents
+#   ouroboros-home register <name> [opts]    register an agent in agents.json
+#   ouroboros-home unregister <name>         remove an agent from agents.json
+#   ouroboros-home build [--version V]       build localhost/ouroboros-home:V
+#   ouroboros-home [-a A] up [TAG]           create/start container and auto-start server
+#   ouroboros-home [-a A] stop               gracefully stop server & container
+#   ouroboros-home [-a A] start-server       start Ouroboros server
+#   ouroboros-home [-a A] stop-server        stop Ouroboros server
+#   ouroboros-home [-a A] restart-server     restart Ouroboros server
+#   ouroboros-home [-a A] stage <repo> [br]  stage a host Git repo/worktree
+#   ouroboros-home [-a A] harvest <name> [b] fetch commits from staged repo back to host
+#   ouroboros-home [-a A] unstage <name>     close matching project tab & remove workspace
+#   ouroboros-home [-a A] workspaces         list staged project workspaces
+#   ouroboros-home [-a A] cli <args...>      run `ouroboros <args...>` inside container
+#   ouroboros-home [-a A] test [pytest-args] run pytest on the brain repo
+#   ouroboros-home [-a A] check              verify Portage Python hygiene
+#   ouroboros-home [-a A] snapshot [TAG]     save container rootfs (golden + snap-* tags)
+#   ouroboros-home [-a A] snapshots          list snapshots, layer sizes & protection
+#   ouroboros-home [-a A] prune-snapshots [--keep N] remove old snap-* tags (default keep 2)
+#   ouroboros-home [-a A] reset [TAG] [-y]   reset container rootfs to :TAG
+#   ouroboros-home [-a A] terminal [path] [--root] open interactive shell (alias: shell)
+#   ouroboros-home [-a A] run|root <cmd...>  run command inside container (agent / root)
+#   ouroboros-home [-a A] down [-y]          remove container (prompts for confirm)
+#   ouroboros-home [-a A] utcp-sync [opts]   sync filtered UTCP policy, skill & broker daemon
+#   ouroboros-home [-a A] utcp-status        show host UTCP credential broker status
+#   ouroboros-home [-a A] utcp-stop          stop host UTCP credential broker daemon
+#   ouroboros-home [-a A] status             show container and images
+#
+# Can be run from any directory. Set OVERLAY_DIR (used only by 'build') to
+# override the default ~/code/repos/github/adaptive-overlay build-context path.
+
+set -euo pipefail
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+EXTRAS_DIR="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
+CONFIG_DIR="${OUROBOROS_CONFIG_DIR:-${OUROBOROS_CONFIG_HOST_DIR:-${XDG_CONFIG_HOME:-${HOME}/.config}/ouroboros}}"
+export OUROBOROS_CONFIG_DIR="${CONFIG_DIR}"
+
+load_config_env() {
+    local cfg_file="${CONFIG_DIR}/config.env"
+    [ -f "${cfg_file}" ] || return 0
+    local entry key val
+    while IFS= read -r -d '' entry; do
+        key="${entry%%=*}"
+        val="${entry#*=}"
+        case "${key}" in
+            PWD|OLDPWD|SHLVL|_|HOME) continue ;;
+        esac
+        if [ -z "${!key+x}" ]; then
+            printf -v "${key}" '%s' "${val}"
+            export "${key}"
+        fi
+    done < <(env -i HOME="${HOME}" bash -c 'set -a; . "$1" >/dev/null; env -0' _ "${cfg_file}")
+}
+load_config_env
+
+if [ -n "${OUROBOROS_SHARE_DIR:-}" ]; then
+    SHARE_DIR="${OUROBOROS_SHARE_DIR}"
+elif [ -d "${EXTRAS_DIR}/containers/ouroboros-home" ]; then
+    SHARE_DIR="${EXTRAS_DIR}"
+elif [ -d "/usr/share/ouroboros-host/containers/ouroboros-home" ]; then
+    SHARE_DIR="/usr/share/ouroboros-host"
+else
+    SHARE_DIR="${EXTRAS_DIR}"
+fi
+
+PYTHON_BIN="${OUROBOROS_PYTHON:-python3}"
+run_py() {
+    if [ -f "${EXTRAS_DIR}/ouroboros_extras/__init__.py" ]; then
+        PYTHONPATH="${EXTRAS_DIR}${PYTHONPATH:+:${PYTHONPATH}}" "${PYTHON_BIN}" "$@"
+    else
+        "${PYTHON_BIN}" "$@"
+    fi
+}
+
+if [ -z "${OVERLAY_DIR:-}" ]; then
+    if [ -f "${HOME}/code/repos/github/adaptive-overlay/metadata/layout.conf" ]; then
+        OVERLAY_DIR="${HOME}/code/repos/github/adaptive-overlay"
+    elif [ -f "/var/db/repos/adaptive-overlay/metadata/layout.conf" ]; then
+        OVERLAY_DIR="/var/db/repos/adaptive-overlay"
+    else
+        OVERLAY_DIR="${HOME}/code/repos/github/adaptive-overlay"
+    fi
+fi
+
+REPOS_ROOT="${OUROBOROS_REPOS_ROOT:-${HOME}/code/repos}"
+IMAGE="localhost/ouroboros-home"
+CPUSET="${OUROBOROS_CPUSET:-}"
+TASKSET_CMD=()
+if [ -n "${CPUSET}" ]; then
+    TASKSET_CMD=(taskset -c "${CPUSET}")
+fi
+CPU_SHARES="${OUROBOROS_CPU_SHARES:-256}"
+CPU_WEIGHT="${OUROBOROS_CPU_WEIGHT:-10}"
+TEST_WORKERS="${OUROBOROS_PREFLIGHT_TEST_WORKERS:-16}"
+SEED_REPO="${OUROBOROS_SEED_REPO:-https://github.com/razzant/ouroboros.git}"
+GIT_USER_NAME="${OUROBOROS_GIT_USER_NAME:-$(git config --global user.name 2>/dev/null || true)}"
+GIT_USER_NAME="${GIT_USER_NAME:-Ouroboros Agent}"
+GIT_USER_EMAIL="${OUROBOROS_GIT_USER_EMAIL:-$(git config --global user.email 2>/dev/null || true)}"
+GIT_USER_EMAIL="${GIT_USER_EMAIL:-agent@localhost}"
+GIT_SSH_REWRITE_PREFIX="${OUROBOROS_GIT_SSH_REWRITE_PREFIX:-}"
+GIT_SSH_REWRITE_INSTEAD_OF="${OUROBOROS_GIT_SSH_REWRITE_INSTEAD_OF:-}"
+
+usage() {
+    sed -n '/^# Global flags/,/^# Can be run/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
+    exit 1
+}
+
+AGENT_ARG="${OUROBOROS_AGENT:-viper}"
+PORT_OVERRIDE=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -a|--agent)
+            AGENT_ARG="${2:?$1 needs an agent name}"; shift 2 ;;
+        --agent=*)
+            AGENT_ARG="${1#--agent=}"; shift ;;
+        --port)
+            PORT_OVERRIDE="${2:?--port needs a port}"; shift 2 ;;
+        --port=*)
+            PORT_OVERRIDE="${1#--port=}"; shift ;;
+        -h|--help)
+            usage ;;
+        *)
+            break ;;
+    esac
+done
+
+CMD="${1:-}"
+[ $# -gt 0 ] && shift
+[ -n "${CMD}" ] || usage
+
+case "${CMD}" in
+    agents)
+        run_py -m ouroboros_extras.agents list "$@"
+        exit 0
+        ;;
+    register)
+        run_py -m ouroboros_extras.agents register "$@"
+        exit 0
+        ;;
+    unregister)
+        run_py -m ouroboros_extras.agents unregister "$@"
+        exit 0
+        ;;
+esac
+
+eval "$(
+    run_py -m ouroboros_extras.agents env \
+        "${AGENT_ARG}" ${PORT_OVERRIDE:+--port "${PORT_OVERRIDE}"}
+)"
+
+SELF_ARGS=(-a "${AGENT_NAME}")
+SELF_HINT=""
+if [ "${AGENT_NAME}" != "viper" ]; then
+    SELF_HINT="-a ${AGENT_NAME}"
+fi
+if [ -n "${PORT_OVERRIDE}" ]; then
+    SELF_ARGS+=(--port "${PORT_OVERRIDE}")
+    SELF_HINT="${SELF_HINT:+${SELF_HINT} }--port ${PORT_OVERRIDE}"
+fi
+
+if [ "${AGENT_IS_REMOTE}" -eq 1 ] && [ "${CMD}" != "build" ]; then
+    echo "error: '${AGENT_NAME}' is configured as a remote agent (${AGENT_URL})." >&2
+    echo "  Local Podman lifecycle commands do not apply; use 'ouroboros-chat -a ${AGENT_NAME} status|search|send'." >&2
+    exit 1
+fi
+
+need_overlay() {
+    if [ ! -f "${OVERLAY_DIR}/metadata/layout.conf" ]; then
+        echo "error: '${OVERLAY_DIR}' does not look like the adaptive-overlay repo root." >&2
+        echo "  Set OVERLAY_DIR to point to adaptive-overlay." >&2
+        exit 1
+    fi
+}
+
+UTCP_CONTAINER_ENV_ARGS=(
+    -e "UTCP_SOCKET_PATH=/home/agent/data/utcp-broker/utcp.sock"
+    -e "UTCP_CONFIG_DIR=/home/agent/data/utcp-client/config"
+    -e "UTCP_CACHE_DIR=/home/agent/data/utcp-client/cache"
+    -e "UTCP_STATE_DIR=/home/agent/data/utcp-client/state"
+)
+
+ensure_utcp_broker() {
+    run_py -m ouroboros_extras.utcp_broker \
+        --data-dir "${DATA_DIR}" --agent "${AGENT_NAME}" ensure
+}
+
+case "${CMD}" in
+    utcp-sync)
+        run_py -m ouroboros_extras.utcp_broker \
+            --data-dir "${DATA_DIR}" --agent "${AGENT_NAME}" sync "$@"
+        exit 0
+        ;;
+    utcp-status)
+        run_py -m ouroboros_extras.utcp_broker \
+            --data-dir "${DATA_DIR}" --agent "${AGENT_NAME}" status "$@"
+        exit 0
+        ;;
+    utcp-stop)
+        run_py -m ouroboros_extras.utcp_broker \
+            --data-dir "${DATA_DIR}" --agent "${AGENT_NAME}" stop "$@"
+        exit 0
+        ;;
+esac
+
+# --- Pick container runtime --------------------------------------------------
+if command -v podman &>/dev/null; then
+    RUNTIME="podman"
+elif command -v docker &>/dev/null; then
+    RUNTIME="docker"
+else
+    echo "error: neither podman nor docker found in PATH." >&2
+    exit 1
+fi
+
+exists() { "${RUNTIME}" container inspect "${NAME}" &>/dev/null; }
+running() {
+    [ "$("${RUNTIME}" container inspect -f '{{.State.Running}}' "${NAME}" 2>/dev/null)" = "true" ]
+}
+need_running() {
+    running || { echo "error: ${NAME} is not running; run '$(basename "$0")${SELF_HINT:+ ${SELF_HINT}} up'." >&2; exit 1; }
+}
+legacy_overlay_mount_source() {
+    local dest src
+    while IFS=$'\t' read -r dest src || [ -n "${dest}" ]; do
+        if [ "${dest}" = "/mnt/adaptive-overlay" ]; then
+            printf '%s\n' "${src}"
+            return 0
+        fi
+    done < <("${RUNTIME}" inspect "${NAME}" --format '{{range .Mounts}}{{.Destination}}{{"\t"}}{{.Source}}{{"\n"}}{{end}}' 2>/dev/null || true)
+    return 1
+}
+apply_cpu_tuning() {
+    running || return 0
+    local cg_rel cg_path sub pid
+    cg_rel="$("${RUNTIME}" inspect "${NAME}" --format '{{.State.CgroupPath}}' 2>/dev/null || true)"
+    if [ -n "${cg_rel}" ]; then
+        cg_path="/sys/fs/cgroup${cg_rel}"
+        for sub in "${cg_path}" "${cg_path}/container"; do
+            [ -d "${sub}" ] || continue
+            if [ -n "${OUROBOROS_CPUS:-}" ]; then
+                printf '%s 100000\n' "$(( OUROBOROS_CPUS * 100000 ))" > "${sub}/cpu.max" 2>/dev/null || true
+            else
+                printf 'max 100000\n' > "${sub}/cpu.max" 2>/dev/null || true
+            fi
+            printf '%s\n' "${CPU_WEIGHT}" > "${sub}/cpu.weight" 2>/dev/null || true
+            if [ -n "${CPUSET}" ] && [ -f "${sub}/cgroup.procs" ]; then
+                while IFS= read -r pid; do
+                    [ -n "${pid}" ] && taskset -acp "${CPUSET}" "${pid}" >/dev/null 2>&1 || true
+                done < "${sub}/cgroup.procs"
+            fi
+        done
+    fi
+}
+tty_flags() { if [ -t 0 ] && [ -t 2 ]; then echo "-it"; else echo "-i"; fi; }
+
+latest_version() {
+    need_overlay
+    find "${OVERLAY_DIR}/app-ai/ouroboros" -name 'ouroboros-*.ebuild' ! -name '*9999*' \
+        | sed 's|.*/ouroboros-||; s|\.ebuild$||' | sort -V | tail -n1
+}
+
+resolve_host_repo() {
+    local spec="$1"
+    if [ -d "${spec}" ] && git -C "${spec}" rev-parse --is-inside-work-tree &>/dev/null; then
+        (cd "${spec}" && pwd -P)
+        return 0
+    fi
+    if [ -d "${REPOS_ROOT}/${spec}" ] && git -C "${REPOS_ROOT}/${spec}" rev-parse --is-inside-work-tree &>/dev/null; then
+        (cd "${REPOS_ROOT}/${spec}" && pwd -P)
+        return 0
+    fi
+    local sub
+    for sub in "${REPOS_ROOT}"/*/"${spec}"; do
+        if [ -d "${sub}" ] && git -C "${sub}" rev-parse --is-inside-work-tree &>/dev/null; then
+            (cd "${sub}" && pwd -P)
+            return 0
+        fi
+    done
+    echo "error: could not resolve Git repository '${spec}' (checked path and ${REPOS_ROOT})." >&2
+    return 1
+}
+
+bootstrap_brain_if_empty() {
+    local var
+    local bootstrap_env_args=()
+    for var in \
+        OUROBOROS_BOOTSTRAP_BASE_URL \
+        OUROBOROS_BOOTSTRAP_API_KEY \
+        OUROBOROS_BOOTSTRAP_MODEL \
+        OUROBOROS_BOOTSTRAP_MODEL_LIGHT \
+        OUROBOROS_BOOTSTRAP_MODEL_HEAVY \
+        OUROBOROS_BOOTSTRAP_MODEL_FALLBACKS \
+        OUROBOROS_BOOTSTRAP_MODEL_VISION \
+        OUROBOROS_BOOTSTRAP_MODEL_CONSCIOUSNESS \
+        OUROBOROS_BOOTSTRAP_MODEL_SAFETY \
+        COPILOT_GITHUB_TOKEN
+    do
+        if [ -n "${!var:-}" ]; then
+            export "${var}"
+            bootstrap_env_args+=(-e "${var}")
+        fi
+    done
+    "${RUNTIME}" exec -u agent -w /home/agent/ouroboros \
+        -e "SEED_REPO=${SEED_REPO}" \
+        -e "BRAIN_BRANCH=${BRAIN_BRANCH}" \
+        -e "TRUNK_BRANCH=${TRUNK_BRANCH}" \
+        -e "AGENT_NAME=${AGENT_NAME}" \
+        -e "GIT_USER_NAME=${GIT_USER_NAME}" \
+        -e "GIT_USER_EMAIL=${GIT_USER_EMAIL}" \
+        -e "GIT_SSH_REWRITE_PREFIX=${GIT_SSH_REWRITE_PREFIX}" \
+        -e "GIT_SSH_REWRITE_INSTEAD_OF=${GIT_SSH_REWRITE_INSTEAD_OF}" \
+        "${bootstrap_env_args[@]}" \
+        "${NAME}" "${TASKSET_CMD[@]}" bash -lc '
+        set -euo pipefail
+        git config --global user.name "${GIT_USER_NAME}"
+        git config --global user.email "${GIT_USER_EMAIL}"
+        if [ -f /home/agent/.ssh/id_ed25519 ] && [ -n "${GIT_SSH_REWRITE_PREFIX:-}" ] && [ -n "${GIT_SSH_REWRITE_INSTEAD_OF:-}" ]; then
+            git config --global --replace-all "url.${GIT_SSH_REWRITE_INSTEAD_OF}.insteadOf" "${GIT_SSH_REWRITE_PREFIX}"
+        fi
+        if [ ! -d /home/agent/ouroboros/.git ]; then
+            echo "==> Bootstrapping /home/agent/ouroboros (agent=${AGENT_NAME}, branch=${BRAIN_BRANCH}, trunk=${TRUNK_BRANCH})"
+            cloned=0
+            if [ -n "${SEED_REPO:-}" ] && [ -z "$(ls -A /home/agent/ouroboros 2>/dev/null)" ]; then
+                if git clone --branch "${TRUNK_BRANCH}" "${SEED_REPO}" /home/agent/ouroboros 2>/dev/null; then
+                    cloned=1
+                fi
+            fi
+            if [ "${cloned}" -eq 1 ]; then
+                git -C /home/agent/ouroboros config user.name "${GIT_USER_NAME}"
+                git -C /home/agent/ouroboros config user.email "${GIT_USER_EMAIL}"
+                git -C /home/agent/ouroboros remote add upstream https://github.com/razzant/ouroboros.git 2>/dev/null || true
+                if [ "${BRAIN_BRANCH}" != "${TRUNK_BRANCH}" ]; then
+                    git -C /home/agent/ouroboros checkout -B "${BRAIN_BRANCH}" "origin/${TRUNK_BRANCH}"
+                fi
+            else
+                echo "    (remote clone unavailable; falling back to /usr/share/ouroboros/seed)"
+                cp -a /usr/share/ouroboros/seed/. /home/agent/ouroboros/
+                git init -q -b "${BRAIN_BRANCH}" /home/agent/ouroboros
+                git -C /home/agent/ouroboros config user.name "${GIT_USER_NAME}"
+                git -C /home/agent/ouroboros config user.email "${GIT_USER_EMAIL}"
+                [ -n "${SEED_REPO:-}" ] && git -C /home/agent/ouroboros remote add origin "${SEED_REPO}" || true
+                git -C /home/agent/ouroboros remote add upstream https://github.com/razzant/ouroboros.git || true
+                git -C /home/agent/ouroboros add -A
+                git -C /home/agent/ouroboros commit -q -m "Initial seed bootstrap from Portage"
+                seed_ver="$(tr -d "[:space:]" < /home/agent/ouroboros/VERSION)"
+                [ -n "${seed_ver}" ] && git -C /home/agent/ouroboros tag -f "v${seed_ver}" HEAD
+            fi
+            if [ "${BRAIN_BRANCH}" != "ouroboros" ]; then
+                printf "{\"managed_local_branch\":\"%s\",\"managed_local_stable_branch\":\"%s-stable\",\"managed_remote_name\":\"origin\"}\n" \
+                    "${BRAIN_BRANCH}" "${BRAIN_BRANCH}" > /home/agent/ouroboros/.git/ouroboros-managed.json
+            fi
+        fi
+        BOOTSTRAP_KEY="${OUROBOROS_BOOTSTRAP_API_KEY:-${COPILOT_GITHUB_TOKEN:-}}"
+        if [ ! -f /home/agent/data/settings.json ] \
+            && [ -n "${OUROBOROS_BOOTSTRAP_BASE_URL:-}" ] \
+            && [ -n "${OUROBOROS_BOOTSTRAP_MODEL:-}" ] \
+            && [ -n "${BOOTSTRAP_KEY}" ]; then
+            BOOTSTRAP_API_KEY="${BOOTSTRAP_KEY}" python3 -c "
+import os
+from ouroboros.config import SETTINGS_PATH, load_settings, prepare_settings_for_persist, serialize_settings
+from ouroboros.utils import write_text_atomic
+s = dict(load_settings())
+s[\"OPENAI_COMPATIBLE_BASE_URL\"] = os.environ[\"OUROBOROS_BOOTSTRAP_BASE_URL\"].strip()
+s[\"OPENAI_COMPATIBLE_API_KEY\"] = os.environ[\"BOOTSTRAP_API_KEY\"].strip()
+s[\"OUROBOROS_MODEL\"] = os.environ[\"OUROBOROS_BOOTSTRAP_MODEL\"].strip()
+mapping = {
+    \"OUROBOROS_BOOTSTRAP_MODEL_LIGHT\": \"OUROBOROS_MODEL_LIGHT\",
+    \"OUROBOROS_BOOTSTRAP_MODEL_HEAVY\": \"OUROBOROS_MODEL_HEAVY\",
+    \"OUROBOROS_BOOTSTRAP_MODEL_FALLBACKS\": \"OUROBOROS_MODEL_FALLBACKS\",
+    \"OUROBOROS_BOOTSTRAP_MODEL_VISION\": \"OUROBOROS_MODEL_VISION\",
+    \"OUROBOROS_BOOTSTRAP_MODEL_CONSCIOUSNESS\": \"OUROBOROS_MODEL_CONSCIOUSNESS\",
+    \"OUROBOROS_BOOTSTRAP_MODEL_SAFETY\": \"OUROBOROS_MODEL_SAFETY\",
+}
+authored = []
+for src_key, dst_key in mapping.items():
+    val = os.environ.get(src_key, \"\").strip()
+    if val:
+        s[dst_key] = val
+        if dst_key == \"OUROBOROS_MODEL_SAFETY\":
+            authored.append(dst_key)
+to_write = prepare_settings_for_persist(
+    s,
+    authored_keys=tuple(authored),
+    allow_safety_lowering=bool(authored),
+)
+write_text_atomic(SETTINGS_PATH, serialize_settings(to_write))
+"
+        fi
+    '
+}
+
+case "${CMD}" in
+build)
+    need_overlay
+    VERSION=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --version) VERSION="${2:?--version needs a value}"; shift 2 ;;
+            *) usage ;;
+        esac
+    done
+    VERSION="${VERSION:-$(latest_version)}"
+    [ -n "${VERSION}" ] || { echo "error: no app-ai/ouroboros ebuild found." >&2; exit 1; }
+    echo "==> Building ${IMAGE}:${VERSION} using ${RUNTIME} (cpuset=${CPUSET:-all}, shares=${CPU_SHARES}${OUROBOROS_CPUS:+, cpus=${OUROBOROS_CPUS}})"
+    echo "    Share   : ${SHARE_DIR}"
+    echo "    Overlay : ${OVERLAY_DIR}"
+    BUILD_ARGS=(--pull=newer --cpu-shares="${CPU_SHARES}")
+    if [ -n "${CPUSET}" ]; then
+        BUILD_ARGS+=(--cpuset-cpus="${CPUSET}")
+    fi
+    if [ -n "${OUROBOROS_CPUS:-}" ]; then
+        BUILD_ARGS+=(--cpu-period=100000 --cpu-quota="$(( OUROBOROS_CPUS * 100000 ))")
+    fi
+    if [ -n "${OUROBOROS_MARCH_FLAGS:-}" ]; then
+        BUILD_ARGS+=(--build-arg "MARCH_FLAGS=${OUROBOROS_MARCH_FLAGS}")
+    fi
+    if [ -n "${OUROBOROS_CPU_FLAGS_X86:-}" ]; then
+        BUILD_ARGS+=(--build-arg "CPU_FLAGS_X86=${OUROBOROS_CPU_FLAGS_X86}")
+    fi
+    "${TASKSET_CMD[@]}" "${RUNTIME}" build \
+        "${BUILD_ARGS[@]}" \
+        -f "${SHARE_DIR}/containers/ouroboros-home/Containerfile" \
+        --build-arg "OUROBOROS_VERSION=${VERSION}" \
+        --build-arg "MAKEOPTS=-j${OUROBOROS_JOBS:-8}" \
+        -t "${IMAGE}:${VERSION}" -t "${IMAGE}:latest" \
+        "${OVERLAY_DIR}"
+    echo "==> Built ${IMAGE}:${VERSION} (also :latest)."
+    ;;
+up)
+    TAG="${1:-latest}"
+    mkdir -p "${BRAIN_DIR}" "${DATA_DIR}" "${CARGO_DIR}" "${CONFIG_DIR}" \
+        "${WORKSPACES_DIR}/projects" \
+        "${WORKSPACES_DIR}/subagent_worktrees" \
+        "${WORKSPACES_DIR}/Deliverables"
+    if running; then
+        echo "${NAME} is already running."
+        if legacy_src="$(legacy_overlay_mount_source)"; then
+            echo "note: ${NAME} still carries a legacy /mnt/adaptive-overlay bind mount from ${legacy_src} (slated for removal on next container recreation)."
+        fi
+    elif exists; then
+        if ! "${RUNTIME}" start "${NAME}" >/dev/null; then
+            if legacy_src="$(legacy_overlay_mount_source)" && [ -n "${legacy_src}" ] && [ ! -d "${legacy_src}" ]; then
+                echo "error: failed to start '${NAME}' because its legacy /mnt/adaptive-overlay bind-mount source no longer exists: ${legacy_src}" >&2
+                echo "  Refusing to delete or recreate '${NAME}' automatically." >&2
+                echo "  Run a coordinated maintenance-window cutover to preserve container rootfs changes:" >&2
+                echo "    1. Snapshot rootfs : $(basename "$0")${SELF_HINT:+ ${SELF_HINT}} snapshot" >&2
+                echo "    2. Rename old      : ${RUNTIME} rename ${NAME} ${NAME}-legacy" >&2
+                echo "    3. Recreate clean  : $(basename "$0")${SELF_HINT:+ ${SELF_HINT}} up ${AGENT_NAME}" >&2
+            fi
+            exit 1
+        fi
+        echo "${NAME} started."
+        if legacy_src="$(legacy_overlay_mount_source)"; then
+            echo "note: ${NAME} still carries a legacy /mnt/adaptive-overlay bind mount from ${legacy_src} (slated for removal on next container recreation)."
+        fi
+    else
+        "${RUNTIME}" image exists "${IMAGE}:${TAG}" || {
+            echo "error: ${IMAGE}:${TAG} not found; run '$(basename "$0") build'." >&2; exit 1; }
+        ensure_utcp_broker
+        EXTRA_ARGS=()
+        if [ "${RUNTIME}" = "podman" ]; then
+            EXTRA_ARGS+=(--userns=keep-id)
+        fi
+        PASSTHROUGH_VARS=(
+            ${OUROBOROS_PASSTHROUGH_VARS:-
+                ANTHROPIC_API_KEY
+                OPENROUTER_API_KEY
+                DEEPSEEK_API_KEY
+                GEMINI_API_KEY
+                AZURE_OPENAI_ENDPOINT
+                AZURE_FOUNDRY_ENDPOINT
+                AZURE_FOUNDRY_API_KEY
+                GITHUB_TOKEN
+                COPILOT_GITHUB_TOKEN
+                PROJECT_TOKEN
+            }
+        )
+        for var in "${PASSTHROUGH_VARS[@]}"; do
+            if [ -n "${!var:-}" ]; then
+                EXTRA_ARGS+=(-e "${var}")
+            fi
+        done
+        EXTRA_ARGS+=(-e "OPENAI_API_KEY=" -e "OUROBOROS_TRUST_NONLOCAL_BIND_WITHOUT_PASSWORD=1" -e "OUROBOROS_PREFLIGHT_TEST_WORKERS=${TEST_WORKERS}" "${UTCP_CONTAINER_ENV_ARGS[@]}")
+        if [ -f "${CONFIG_DIR}/.env" ]; then
+            EXTRA_ARGS+=(--env-file "${CONFIG_DIR}/.env")
+        fi
+        if [ -d "${CONFIG_DIR}/ssh" ]; then
+            EXTRA_ARGS+=(-v "${CONFIG_DIR}/ssh:/home/agent/.ssh:ro")
+        fi
+        EXTRA_ARGS+=(--cpu-shares="${CPU_SHARES}")
+        if [ -n "${CPUSET}" ]; then
+            EXTRA_ARGS+=(--cpuset-cpus="${CPUSET}")
+        fi
+        if [ -n "${OUROBOROS_CPUS:-}" ]; then
+            EXTRA_ARGS+=(--cpus="${OUROBOROS_CPUS}")
+        fi
+        "${TASKSET_CMD[@]}" "${RUNTIME}" run -d --init \
+            --name "${NAME}" \
+            --hostname "${CONTAINER_HOSTNAME}" \
+            "${EXTRA_ARGS[@]}" \
+            -p "127.0.0.1:${PORT}:8765" \
+            -v "${BRAIN_DIR}:/home/agent/ouroboros:rw" \
+            -v "${DATA_DIR}:/home/agent/data:rw" \
+            -v "${CARGO_DIR}:/home/agent/.cargo:rw" \
+            -v "${WORKSPACES_DIR}:/workspaces:rw" \
+            "${IMAGE}:${TAG}" >/dev/null
+        echo "${NAME} created from ${IMAGE}:${TAG} (Web UI port 127.0.0.1:${PORT})."
+    fi
+    ensure_utcp_broker
+    apply_cpu_tuning
+    bootstrap_brain_if_empty
+    "$0" "${SELF_ARGS[@]}" start-server
+    ;;
+stop)
+    if running; then
+        "$0" "${SELF_ARGS[@]}" stop-server
+        "${RUNTIME}" stop "${NAME}" >/dev/null
+        echo "${NAME} container stopped (rootfs and volumes preserved)."
+    else
+        echo "${NAME} is already stopped."
+    fi
+    ;;
+start-server)
+    need_running
+    ensure_utcp_broker
+    apply_cpu_tuning
+    bootstrap_brain_if_empty
+    if "${RUNTIME}" exec -u agent "${NAME}" pgrep -f "[/]home/agent/ouroboros/server.py" >/dev/null 2>&1; then
+        echo "Ouroboros server (${AGENT_DISPLAY_NAME}) is already running on http://127.0.0.1:${PORT}"
+        exit 0
+    fi
+    "${RUNTIME}" exec -d -u agent -w /home/agent/ouroboros "${UTCP_CONTAINER_ENV_ARGS[@]}" -e "OUROBOROS_PREFLIGHT_TEST_WORKERS=${TEST_WORKERS}" "${NAME}" "${TASKSET_CMD[@]}" bash -lc '
+        mkdir -p /home/agent/data/logs
+        while true; do
+            OUROBOROS_TRUST_NONLOCAL_BIND_WITHOUT_PASSWORD=1 \
+            PYTHONPATH=/home/agent/ouroboros python3 /home/agent/ouroboros/server.py \
+                >>/home/agent/data/logs/habitat-server.log 2>&1
+            rc=$?
+            # Exit 42 is Ouroboros self-restart handoff; exit 0/99 is clean/panic stop.
+            if [ "$rc" -ne 42 ]; then
+                exit "$rc"
+            fi
+            sleep 1
+        done
+    '
+    echo "Ouroboros server (${AGENT_DISPLAY_NAME}) started on http://127.0.0.1:${PORT}"
+    ;;
+stop-server)
+    need_running
+    "${RUNTIME}" exec -u agent "${NAME}" bash -lc '
+        pkill -f "[/]home/agent/ouroboros/server.py" 2>/dev/null || true
+        for _ in $(seq 1 30); do
+            pgrep -f "[/]home/agent/ouroboros/server.py" >/dev/null 2>&1 || exit 0
+            sleep 0.5
+        done
+    '
+    echo "Ouroboros server (${AGENT_DISPLAY_NAME}) stopped."
+    ;;
+restart-server)
+    "$0" "${SELF_ARGS[@]}" stop-server
+    "$0" "${SELF_ARGS[@]}" start-server
+    ;;
+stage)
+    SRC_SPEC="${1:-}"
+    WORK_BRANCH="${2:-ouroboros-work}"
+    [ -n "${SRC_SPEC}" ] || usage
+    SRC_PATH="$(resolve_host_repo "${SRC_SPEC}")"
+    REPO_NAME="$(basename "${SRC_PATH}")"
+    DEST_PATH="${WORKSPACES_DIR}/projects/${REPO_NAME}"
+
+    COMMON_GIT_DIR="$(git -C "${SRC_PATH}" rev-parse --path-format=absolute --git-common-dir)"
+    HEAD_COMMIT="$(git -C "${SRC_PATH}" rev-parse HEAD)"
+    USER_NAME="$(git -C "${SRC_PATH}" config user.name || printf '%s\n' "${GIT_USER_NAME}")"
+    USER_EMAIL="$(git -C "${SRC_PATH}" config user.email || printf '%s\n' "${GIT_USER_EMAIL}")"
+    UPSTREAM_URL="$(git -C "${SRC_PATH}" remote get-url origin 2>/dev/null || true)"
+
+    mkdir -p "${WORKSPACES_DIR}/projects"
+    if [ -d "${DEST_PATH}/.git" ]; then
+        echo "==> Updating existing staged workspace: ${DEST_PATH}"
+        git -C "${DEST_PATH}" fetch --no-tags "${COMMON_GIT_DIR}" "${HEAD_COMMIT}"
+        git -C "${DEST_PATH}" checkout -B "${WORK_BRANCH}" FETCH_HEAD
+    else
+        echo "==> Cloning ${SRC_PATH} -> ${DEST_PATH} (branch: ${WORK_BRANCH})"
+        git clone --no-local "${COMMON_GIT_DIR}" "${DEST_PATH}"
+        git -C "${DEST_PATH}" checkout -B "${WORK_BRANCH}" "${HEAD_COMMIT}"
+        git -C "${DEST_PATH}" remote remove origin 2>/dev/null || true
+        if [ -n "${UPSTREAM_URL}" ]; then
+            git -C "${DEST_PATH}" remote add origin "${UPSTREAM_URL}" || true
+        fi
+    fi
+    git -C "${DEST_PATH}" config user.name "${USER_NAME}"
+    git -C "${DEST_PATH}" config user.email "${USER_EMAIL}"
+    printf '%s\n' "${SRC_PATH}" > "${DEST_PATH}/.git/ouroboros-source-path"
+
+    echo "==> Staged '${REPO_NAME}' for Ouroboros:"
+    echo "    Host path      : ${DEST_PATH}"
+    echo "    Container path : /workspaces/projects/${REPO_NAME}"
+    echo "    Git identity   : ${USER_NAME} <${USER_EMAIL}>"
+    echo "    Active branch  : ${WORK_BRANCH}"
+    ;;
+harvest)
+    TARGET_SPEC="${1:-}"
+    HARVEST_BRANCH="${2:-}"
+    [ -n "${TARGET_SPEC}" ] || usage
+
+    if [ -d "${WORKSPACES_DIR}/projects/$(basename "${TARGET_SPEC}")/.git" ]; then
+        REPO_NAME="$(basename "${TARGET_SPEC}")"
+    else
+        SRC_RESOLVED="$(resolve_host_repo "${TARGET_SPEC}")"
+        REPO_NAME="$(basename "${SRC_RESOLVED}")"
+    fi
+    STAGE_PATH="${WORKSPACES_DIR}/projects/${REPO_NAME}"
+    [ -d "${STAGE_PATH}/.git" ] || {
+        echo "error: no staged workspace found at ${STAGE_PATH}." >&2
+        exit 1
+    }
+
+    if [ -f "${STAGE_PATH}/.git/ouroboros-source-path" ] && [ ! -d "${TARGET_SPEC}" ]; then
+        HOST_REPO="$(cat "${STAGE_PATH}/.git/ouroboros-source-path")"
+    else
+        HOST_REPO="$(resolve_host_repo "${TARGET_SPEC}")"
+    fi
+
+    STAGE_BRANCH="$(git -C "${STAGE_PATH}" rev-parse --abbrev-ref HEAD)"
+    HARVEST_BRANCH="${HARVEST_BRANCH:-ouroboros/${STAGE_BRANCH}}"
+
+    git -C "${HOST_REPO}" fetch --no-tags "${STAGE_PATH}" "HEAD:refs/heads/${HARVEST_BRANCH}"
+    echo "==> Harvested commits from ${STAGE_PATH} into ${HOST_REPO}"
+    echo "    Local branch : ${HARVEST_BRANCH}"
+    git -C "${HOST_REPO}" log -n 5 --oneline "${HARVEST_BRANCH}"
+    ;;
+unstage)
+    TARGET_SPEC="${1:-}"
+    [ -n "${TARGET_SPEC}" ] || usage
+    REPO_NAME="$(basename "${TARGET_SPEC}")"
+    STAGE_PATH="${WORKSPACES_DIR}/projects/${REPO_NAME}"
+    CONTAINER_PATH="/workspaces/projects/${REPO_NAME}"
+
+    "${PYTHON_BIN}" - "${PORT}" "${REPO_NAME}" "${CONTAINER_PATH}" <<'PY' || true
+import json
+import sys
+import urllib.request
+
+port, repo_name, container_path = sys.argv[1], sys.argv[2], sys.argv[3]
+base = f"http://127.0.0.1:{port}"
+try:
+    with urllib.request.urlopen(f"{base}/api/state", timeout=5) as resp:
+        state = json.loads(resp.read().decode("utf-8"))
+except Exception:
+    sys.exit(0)
+
+for proj in state.get("projects", []) or []:
+    pid = proj.get("id") or ""
+    pname = proj.get("name") or ""
+    wdir = proj.get("working_dir") or ""
+    if wdir == container_path or pid.lower() == repo_name.lower() or pname.lower().startswith(repo_name.lower()):
+        req = urllib.request.Request(f"{base}/api/projects/{pid}/delete", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as dresp:
+                print(f"==> Closed Viper project tab: {pname} (id={pid}, chat_id={proj.get('chat_id')})")
+        except Exception as exc:
+            print(f"warning: could not delete project {pid}: {exc}", file=sys.stderr)
+PY
+
+    if [ -d "${STAGE_PATH}" ]; then
+        rm -rf "${STAGE_PATH}"
+        echo "==> Removed staged workspace: ${STAGE_PATH}"
+    else
+        echo "==> Staged workspace directory already absent: ${STAGE_PATH}"
+    fi
+    ;;
+workspaces)
+    mkdir -p "${WORKSPACES_DIR}/projects"
+    for dir in "${WORKSPACES_DIR}/projects"/*; do
+        [ -d "${dir}/.git" ] || continue
+        name="$(basename "${dir}")"
+        branch="$(git -C "${dir}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "?")"
+        email="$(git -C "${dir}" config user.email 2>/dev/null || echo "?")"
+        src="$(cat "${dir}/.git/ouroboros-source-path" 2>/dev/null || echo "(cloned in container)")"
+        printf "%-24s branch=%-18s email=%-38s source=%s\n" "${name}" "${branch}" "${email}" "${src}"
+    done
+    ;;
+cli)
+    [ $# -gt 0 ] || usage
+    need_running
+    exec "${RUNTIME}" exec $(tty_flags) -u agent -w /home/agent/ouroboros "${UTCP_CONTAINER_ENV_ARGS[@]}" "${NAME}" \
+        "${TASKSET_CMD[@]}" env PYTHONPATH=/home/agent/ouroboros python3 -m ouroboros.cli "$@"
+    ;;
+test)
+    need_running
+    if [ $# -eq 0 ]; then
+        set -- -q --tb=short -m "not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet"
+    fi
+    exec "${RUNTIME}" exec $(tty_flags) -u agent -w /home/agent/ouroboros "${UTCP_CONTAINER_ENV_ARGS[@]}" "${NAME}" \
+        "${TASKSET_CMD[@]}" env PYTHONPATH=/home/agent/ouroboros pytest "$@"
+    ;;
+check)
+    need_running
+    "${RUNTIME}" exec -i -u agent -w /home/agent "${UTCP_CONTAINER_ENV_ARGS[@]}" "${NAME}" \
+        "${TASKSET_CMD[@]}" bash < "${SHARE_DIR}/containers/ouroboros-home/home-check-system"
+    run_py -m ouroboros_extras.utcp_broker \
+        --data-dir "${DATA_DIR}" --agent "${AGENT_NAME}" status --brief --if-configured
+    ;;
+snapshot)
+    USER_TAG="${1:-}"
+    exists || { echo "error: no ${NAME} container to snapshot." >&2; exit 1; }
+    if [ "${AGENT_NAME}" = "viper" ]; then
+        TS_TAG="snap-$(date +%Y%m%d-%H%M%S)"
+        GOLDEN_TAG="viper"
+    else
+        TS_TAG="snap-${AGENT_NAME}-$(date +%Y%m%d-%H%M%S)"
+        GOLDEN_TAG="${AGENT_NAME}"
+    fi
+    if [ -n "${USER_TAG}" ]; then
+        case "${USER_TAG}" in
+            [0-9]*) echo "error: version tags like '${USER_TAG}' are reserved for built base images." >&2; exit 1 ;;
+        esac
+    fi
+    echo "==> Taking snapshot of ${NAME} container rootfs (/usr)..."
+    if running; then
+        "${RUNTIME}" exec -i -u root "${NAME}" sh -s <<'EOF'
+            rm -rf /var/cache/distfiles/* /var/tmp/portage/* 2>/dev/null || true
+            if ! pgrep -f "[p]ytest|[p]reflight_runner" >/dev/null 2>&1; then
+                find /tmp -maxdepth 1 \( -name "ouroboros-preflight-*" -o -name "ouroboros-pytest-*" -o -name "playwright_*" -o -name "ob-*" -o -name "pytest-of-*" \) -exec rm -rf -- {} + 2>/dev/null || true
+            else
+                echo "    note: active pytest/preflight detected; pruning only stale (>20m) /tmp scratch" >&2
+                find /tmp -maxdepth 1 -mmin +20 \( -name "ouroboros-preflight-*" -o -name "ouroboros-pytest-*" -o -name "playwright_*" -o -name "ob-*" -o -name "pytest-of-*" \) -exec rm -rf -- {} + 2>/dev/null || true
+            fi
+EOF
+    fi
+    COMMIT_ARGS=(-q)
+    [ "${RUNTIME}" = "podman" ] && COMMIT_ARGS+=(--pause=false)
+    "${RUNTIME}" commit "${COMMIT_ARGS[@]}" "${NAME}" "${IMAGE}:${TS_TAG}" >/dev/null
+    "${RUNTIME}" tag "${IMAGE}:${TS_TAG}" "${IMAGE}:${GOLDEN_TAG}"
+    if [ "${AGENT_NAME}" = "viper" ]; then
+        "${RUNTIME}" tag "${IMAGE}:${TS_TAG}" "${IMAGE}:latest"
+    fi
+    if [ -n "${USER_TAG}" ] && [ "${USER_TAG}" != "${GOLDEN_TAG}" ] && [ "${USER_TAG}" != "latest" ]; then
+        "${RUNTIME}" tag "${IMAGE}:${TS_TAG}" "${IMAGE}:${USER_TAG}"
+    fi
+    TOP_LAYER="$("${RUNTIME}" image tree "${IMAGE}:${GOLDEN_TAG}" | grep 'ID:' | tail -n 1 | sed 's/^[[:space:]]*//')"
+    echo "==> Saved snapshot (${AGENT_DISPLAY_NAME}):"
+    if [ "${AGENT_NAME}" = "viper" ]; then
+        echo "    Rolling golden tags : ${IMAGE}:viper, ${IMAGE}:latest"
+    else
+        echo "    Rolling golden tag  : ${IMAGE}:${GOLDEN_TAG}"
+    fi
+    echo "    Timestamped backup  : ${IMAGE}:${TS_TAG}"
+    [ -n "${USER_TAG}" ] && echo "    Custom tag          : ${IMAGE}:${USER_TAG}"
+    echo "    Top diff layer      : ${TOP_LAYER}"
+    "$0" "${SELF_ARGS[@]}" prune-snapshots --keep "${OUROBOROS_SNAPSHOT_KEEP:-2}"
+    ;;
+snapshots)
+    ACTIVE_IMG_ID=""
+    if exists; then
+        ACTIVE_IMG_ID="$("${RUNTIME}" container inspect -f '{{.Image}}' "${NAME}" 2>/dev/null | cut -c1-12)"
+    fi
+    echo "=== Ouroboros Habitat Images & Snapshots (target=${AGENT_NAME}) ==="
+    echo "Container ${NAME} base image ID: ${ACTIVE_IMG_ID:-none}"
+    echo ""
+    printf "%-38s %-14s %-12s %-22s %s\n" "IMAGE:TAG" "IMAGE ID" "VIRTUAL SZ" "TOP DIFF LAYER" "STATUS"
+    printf "%-38s %-14s %-12s %-22s %s\n" "--------------------------------------" "--------------" "------------" "----------------------" "--------------------"
+    while IFS='|' read -r ref id sz created; do
+        [ -n "${ref}" ] || continue
+        tag="${ref##*:}"
+        top_sz="$("${RUNTIME}" image tree "${ref}" 2>/dev/null | grep 'ID:' | tail -n 1 | awk -F'Size:[[:space:]]*' '{print $2}' | awk '{print $1}')"
+        status="rolling backup"
+        case "${tag}" in
+            [0-9]*) status="PROTECTED (factory base)" ;;
+            viper|latest|"${AGENT_NAME}") status="PROTECTED (golden checkpoint)" ;;
+            snap-*) status="rolling backup" ;;
+            *) status="golden/named checkpoint" ;;
+        esac
+        if [ -n "${ACTIVE_IMG_ID}" ] && [[ "${id}" == "${ACTIVE_IMG_ID}"* ]]; then
+            status="${status} [ACTIVE CONTAINER]"
+        fi
+        printf "%-38s %-14s %-12s %-22s %s\n" "${ref}" "${id}" "${sz}" "${top_sz:-?}" "${status}"
+    done < <("${RUNTIME}" images --filter "reference=${IMAGE}" --format '{{.Repository}}:{{.Tag}}|{{.ID}}|{{.Size}}|{{.CreatedAt}}')
+    ;;
+prune-snapshots)
+    KEEP=2
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --keep) KEEP="${2:?--keep needs a number}"; shift 2 ;;
+            *) usage ;;
+        esac
+    done
+    if [ "${AGENT_NAME}" = "viper" ]; then
+        SNAP_PATTERN='^snap-[0-9]'
+    else
+        SNAP_PATTERN="^snap-${AGENT_NAME}-"
+    fi
+    mapfile -t SNAP_TAGS < <("${RUNTIME}" images --filter "reference=${IMAGE}" --format '{{.Tag}}' | grep -E "${SNAP_PATTERN}" | sort -r || true)
+    if [ "${#SNAP_TAGS[@]}" -le "${KEEP}" ]; then
+        echo "==> Snapshot retention check (${AGENT_NAME}): ${#SNAP_TAGS[@]} snap-* tag(s) present (keep=${KEEP}); nothing to prune."
+    else
+        for (( i=KEEP; i<${#SNAP_TAGS[@]}; i++ )); do
+            old_tag="${SNAP_TAGS[$i]}"
+            echo "==> Pruning old snapshot tag: ${IMAGE}:${old_tag}"
+            "${RUNTIME}" rmi "${IMAGE}:${old_tag}" >/dev/null 2>&1 || true
+        done
+        "${RUNTIME}" image prune -f >/dev/null 2>&1 || true
+    fi
+    ;;
+reset)
+    YES=0
+    TAG="${AGENT_NAME}"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -y|--yes) YES=1; shift ;;
+            *) TAG="$1"; shift ;;
+        esac
+    done
+    if ! "${RUNTIME}" image exists "${IMAGE}:${TAG}"; then
+        TAG="latest"
+    fi
+    if exists && [ "${YES}" -ne 1 ]; then
+        echo "WARNING: 'ouroboros-home${SELF_HINT:+ ${SELF_HINT}} reset ${TAG}' will remove '${NAME}' container"
+        echo "and recreate its /usr rootfs from '${IMAGE}:${TAG}'."
+        echo "  • DESTROYED : Any unsnapshotted Gentoo packages or /usr edits since '${IMAGE}:${TAG}'."
+        echo "  • PRESERVED : Brain repo (${BRAIN_DIR}), Data/SQLite/Memory"
+        echo "                (${DATA_DIR}), Cargo cache (${CARGO_DIR}), and ${WORKSPACES_DIR}."
+        echo "  • TIP       : Run 'ouroboros-home${SELF_HINT:+ ${SELF_HINT}} snapshot' first if you want to save current /usr changes."
+        read -r -p "Type 'yes' to confirm resetting ${NAME} to ${IMAGE}:${TAG}: " ans
+        if [ "${ans}" != "yes" ]; then
+            echo "Aborted."
+            exit 1
+        fi
+    fi
+    "${RUNTIME}" rm -f "${NAME}" >/dev/null 2>&1 || true
+    exec "$0" "${SELF_ARGS[@]}" up "${TAG}"
+    ;;
+terminal|shell)
+    need_running
+    TERM_USER="agent"
+    TERM_DIR=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --root) TERM_USER="root"; shift ;;
+            -*) usage ;;
+            *)
+                if [ -z "${TERM_DIR}" ]; then
+                    TERM_DIR="$1"
+                else
+                    usage
+                fi
+                shift
+                ;;
+        esac
+    done
+    if [ -z "${TERM_DIR}" ]; then
+        if [ "${TERM_USER}" = "root" ]; then
+            TERM_DIR="/root"
+        else
+            TERM_DIR="/home/agent/ouroboros"
+        fi
+    else
+        TERM_DIR="$("${RUNTIME}" exec -u "${TERM_USER}" "${NAME}" sh -c '
+            arg="$1"
+            case "$arg" in
+                /*)
+                    [ -d "$arg" ] && { printf "%s\n" "$arg"; exit 0; }
+                    ;;
+                ~*)
+                    expanded="${HOME}${arg#\~}"
+                    [ -d "$expanded" ] && { printf "%s\n" "$expanded"; exit 0; }
+                    ;;
+                *)
+                    for cand in "/workspaces/projects/$arg" "/workspaces/$arg" "/home/agent/$arg"; do
+                        [ -d "$cand" ] && { printf "%s\n" "$cand"; exit 0; }
+                    done
+                    ;;
+            esac
+            exit 1
+        ' _ "${TERM_DIR}")" || {
+            echo "error: directory '${TERM_DIR}' not found inside container '${NAME}'." >&2
+            exit 1
+        }
+    fi
+    exec "${RUNTIME}" exec $(tty_flags) -u "${TERM_USER}" -w "${TERM_DIR}" "${UTCP_CONTAINER_ENV_ARGS[@]}" "${NAME}" "${TASKSET_CMD[@]}" bash -l
+    ;;
+run|root)
+    [ $# -gt 0 ] || usage
+    need_running
+    if [ "${CMD}" = "root" ]; then user=root; dir=/root; else user=agent; dir=/home/agent/ouroboros; fi
+    exec "${RUNTIME}" exec $(tty_flags) -u "${user}" -w "${dir}" "${UTCP_CONTAINER_ENV_ARGS[@]}" "${NAME}" "${TASKSET_CMD[@]}" bash -lc "$*"
+    ;;
+down)
+    YES=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -y|--yes) YES=1; shift ;;
+            *) usage ;;
+        esac
+    done
+    exists || { echo "${NAME} container does not exist."; exit 0; }
+    if [ "${YES}" -ne 1 ]; then
+        echo "WARNING: 'ouroboros-home${SELF_HINT:+ ${SELF_HINT}} down' runs '${RUNTIME} rm -f ${NAME}', which permanently"
+        echo "deletes the container instance and any unsnapshotted changes in its /usr rootfs!"
+        echo "  • If you just want to shut down ${AGENT_DISPLAY_NAME} or reboot your PC, use:"
+        echo "      ouroboros-home${SELF_HINT:+ ${SELF_HINT}} stop"
+        echo "  • If you installed packages in /usr that you want to keep, run this first:"
+        echo "      ouroboros-home${SELF_HINT:+ ${SELF_HINT}} snapshot"
+        echo "  • Host bind-mounts (brain, data, cargo, workspaces) and saved image tags are kept."
+        read -r -p "Type 'yes' to permanently remove the ${NAME} container instance: " ans
+        if [ "${ans}" != "yes" ]; then
+            echo "Aborted (use 'ouroboros-home${SELF_HINT:+ ${SELF_HINT}} stop' for a non-destructive shutdown)."
+            exit 1
+        fi
+    fi
+    "${RUNTIME}" rm -f "${NAME}" >/dev/null
+    echo "${NAME} removed (host brain/data/workspaces directories and images kept)."
+    ;;
+status)
+    if exists; then
+        "${RUNTIME}" ps -a --filter "name=^${NAME}\$" \
+            --format '{{.Names}}  {{.Image}}  {{.Status}}  {{.Ports}}'
+        if legacy_src="$(legacy_overlay_mount_source)"; then
+            if [ -d "${legacy_src}" ]; then
+                echo "note: ${NAME} still carries a legacy /mnt/adaptive-overlay bind mount from ${legacy_src} (host source exists; slated for removal on next container recreation)."
+            else
+                echo "warning: ${NAME} still carries a legacy /mnt/adaptive-overlay bind mount from ${legacy_src} (host source missing; container start will fail until cutover)."
+            fi
+        fi
+    else
+        echo "${NAME}: no container"
+    fi
+    "${RUNTIME}" images --filter "reference=${IMAGE}" \
+        --format '{{.Repository}}:{{.Tag}}  {{.Size}}  {{.CreatedSince}}'
+    run_py -m ouroboros_extras.utcp_broker \
+        --data-dir "${DATA_DIR}" --agent "${AGENT_NAME}" status --brief
+    ;;
+*)
+    usage
+    ;;
+esac

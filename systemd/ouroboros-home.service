@@ -1,0 +1,16 @@
+[Unit]
+Description=Ouroboros Persistent Podman Habitat (ouroboros-home)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment="PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/usr/bin/ouroboros-home up
+ExecStop=/usr/bin/ouroboros-home stop
+TimeoutStartSec=180
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

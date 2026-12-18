@@ -1,0 +1,179 @@
+# ouroboros-home: persistent Gentoo habitat for razzant/ouroboros.
+#
+# Standalone origin: starts directly from upstream Gentoo stage3
+# (amd64-desktop-systemd) + portage, completely decoupled from the ephemeral
+# CI testenv* containers.
+#
+# All packages — including the GCC toolchain (with LTO), base stage3 @world,
+# and the Ouroboros runtime/developer stack (Python, Rust, Go, Node.js,
+# C/Rust/Cython extensions, Git, GitHub CLI, pkgcheck, pkgdev) — are compiled
+# from source (-getbinpkg) with native host (-march=native) flags, capped at
+# 8 CPU threads (-j8) by default.
+#
+# Local build recipe; CI does not build or publish this image.
+# Build with ouroboros-home (or podman build against adaptive-overlay):
+#   ouroboros-home build
+#   podman build -f containers/ouroboros-home/Containerfile \
+#       --build-arg OUROBOROS_VERSION=7.13.3 -t localhost/ouroboros-home:7.13.3 /path/to/adaptive-overlay
+
+FROM docker.io/gentoo/portage:latest AS portage
+FROM docker.io/gentoo/stage3:amd64-desktop-systemd
+
+COPY --from=portage /var/db/repos/gentoo /var/db/repos/gentoo
+
+ARG OUROBOROS_VERSION=7.13.3
+ARG MAKEOPTS="-j8"
+ARG MARCH_FLAGS="-march=native"
+ARG CPU_FLAGS_X86=""
+
+# ---------------------------------------------------------------------------
+# Layer 1: Native host Portage configuration & repository registration
+# ---------------------------------------------------------------------------
+RUN set -eux; \
+    rm -rf /etc/portage/binrepos.conf /var/cache/binhost; \
+    mkdir -p \
+        /etc/portage/package.accept_keywords \
+        /etc/portage/package.license \
+        /etc/portage/package.use \
+        /etc/portage/repos.conf \
+        /var/db/repos/adaptive-overlay; \
+    { \
+        printf 'COMMON_FLAGS="%s -O2 -pipe"\n' "${MARCH_FLAGS}"; \
+        printf 'CFLAGS="${COMMON_FLAGS}"\nCXXFLAGS="${COMMON_FLAGS}"\nFCFLAGS="${COMMON_FLAGS}"\nFFLAGS="${COMMON_FLAGS}"\n'; \
+        if [ -n "${CPU_FLAGS_X86}" ]; then \
+            printf 'CPU_FLAGS_X86="%s"\n' "${CPU_FLAGS_X86}"; \
+        elif command -v cpuid2cpuflags >/dev/null 2>&1; then \
+            printf '%s\n' "$(cpuid2cpuflags | sed 's/^CPU_FLAGS_X86: /CPU_FLAGS_X86="/; s/$/"/')"; \
+        fi; \
+        printf 'RUSTFLAGS="${RUSTFLAGS} -C target-cpu=native"\n'; \
+        printf 'MAKEOPTS="%s"\n' "${MAKEOPTS}"; \
+        printf 'CARGO_BUILD_JOBS="8"\nEMERGE_DEFAULT_OPTS="--jobs=1 --load-average=8"\nACCEPT_LICENSE="*"\nLLVM_TARGETS="X86 AMDGPU"\nLC_MESSAGES=C.utf8\nL10N="en en-US"\nFEATURES="-getbinpkg -ipc-sandbox -network-sandbox -pid-sandbox -usersandbox"\nPYTHON_TARGETS="python3_14"\nPYTHON_SINGLE_TARGET="python3_14"\n'; \
+    } > /etc/portage/make.conf; \
+    printf 'sys-devel/gcc lto\ndev-lang/rust clippy lto rust-analyzer rust-src rustfmt\n' \
+        > /etc/portage/package.use/sys-devel; \
+    printf '[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\nauto-sync = no\n' \
+        > /etc/portage/repos.conf/gentoo.conf; \
+    printf '[adaptive-overlay]\nlocation = /var/db/repos/adaptive-overlay\nmasters = gentoo\nauto-sync = no\n' \
+        > /etc/portage/repos.conf/adaptive-overlay.conf
+
+# ---------------------------------------------------------------------------
+# Layer 2: Rebuild the compiler toolchain with native host flags + LTO
+# ---------------------------------------------------------------------------
+RUN set -eux; \
+    MAKEOPTS="${MAKEOPTS}" emerge --oneshot --quiet-build sys-apps/portage; \
+    MAKEOPTS="${MAKEOPTS}" emerge --oneshot --quiet-build \
+        sys-devel/binutils \
+        sys-devel/gcc \
+        sys-libs/glibc; \
+    gcc-config 1 || true; \
+    . /etc/profile; \
+    rm -rf /var/tmp/portage/* /var/cache/distfiles/*
+
+# ---------------------------------------------------------------------------
+# Layer 3: Rebuild the entire base stage3 @world with the native toolchain
+# ---------------------------------------------------------------------------
+RUN set -eux; \
+    MAKEOPTS="${MAKEOPTS}" emerge --emptytree --quiet-build @world; \
+    MAKEOPTS="${MAKEOPTS}" emerge --depclean --quiet; \
+    rm -rf /var/tmp/portage/* /var/cache/distfiles/*
+
+# ---------------------------------------------------------------------------
+# Layer 4: Emerge Ouroboros habitat packages, enable git-synced overlays & user
+# ---------------------------------------------------------------------------
+RUN --mount=type=bind,target=/mnt/adaptive-overlay \
+    set -eux; \
+    test -n "${OUROBOROS_VERSION}"; \
+    rm -rf /var/db/repos/adaptive-overlay; \
+    ln -s /mnt/adaptive-overlay /var/db/repos/adaptive-overlay; \
+    cp /mnt/adaptive-overlay/containers/package.accept_keywords \
+        /etc/portage/package.accept_keywords/zz-adaptive-overlay; \
+    cp /mnt/adaptive-overlay/containers/package.license \
+        /etc/portage/package.license/zz-adaptive-overlay; \
+    printf 'app-ai/ouroboros computer-use\nmedia-video/ffmpeg X x264 dav1d vpx -alsa -bluetooth -dvd -libass -opengl -pulseaudio -sdl -vulkan\nx11-base/xorg-server xvfb -xorg\nx11-misc/cua-driver -portal -gnome\ndev-util/utcp -google-manuals\n' \
+        > /etc/portage/package.use/xvfb; \
+    MAKEOPTS="${MAKEOPTS}" emerge --quiet-build \
+        app-admin/sudo \
+        app-eselect/eselect-repository \
+        app-misc/jq \
+        dev-lang/go \
+        dev-lang/rust \
+        dev-python/anthropic \
+        dev-python/browser-harness \
+        dev-python/numpy \
+        dev-python/pydantic \
+        dev-util/github-cli \
+        dev-util/pkgcheck \
+        dev-util/pkgdev \
+        dev-util/scc \
+        dev-util/utcp \
+        media-fonts/jetbrains-mono \
+        media-fonts/noto-emoji \
+        media-fonts/symbols-nerd-font \
+        media-video/ffmpeg \
+        net-libs/nodejs \
+        sys-apps/sd \
+        www-client/google-chrome \
+        x11-misc/wmctrl \
+        "=app-ai/ouroboros-${OUROBOROS_VERSION}"; \
+    eselect repository enable guru; \
+    printf '[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\nsync-type = git\nsync-uri = https://github.com/gentoo-mirror/gentoo.git\nauto-sync = yes\nsync-depth = 1\nsync-git-verify-commit-signature = yes\nsync-openpgp-key-path = /usr/share/openpgp-keys/gentoo-release.asc\nsync-openpgp-keyserver = hkps://keys.gentoo.org\nsync-openpgp-key-refresh-retry-count = 40\nsync-openpgp-key-refresh-retry-overall-timeout = 1200\nsync-openpgp-key-refresh-retry-delay-exp-base = 2\nsync-openpgp-key-refresh-retry-delay-max = 60\nsync-openpgp-key-refresh-retry-delay-mult = 4\n' \
+        > /etc/portage/repos.conf/gentoo.conf; \
+    printf '[adaptive-overlay]\nlocation = /var/db/repos/adaptive-overlay\nmasters = gentoo\nsync-type = git\nsync-uri = https://github.com/Faraclas/adaptive-overlay.git\nauto-sync = yes\n' \
+        > /etc/portage/repos.conf/adaptive-overlay.conf; \
+    rm -rf /var/db/repos/gentoo /var/db/repos/adaptive-overlay; \
+    emaint sync -a; \
+    printf 'dev-python/playwright ~amd64\ndev-python/pyee ~amd64\ndev-util/playwright ~amd64\nnet-misc/grpcurl ~amd64\n' \
+        > /etc/portage/package.accept_keywords/playwright; \
+    MAKEOPTS="${MAKEOPTS}" emerge --quiet-build \
+        dev-python/playwright \
+        net-misc/grpcurl; \
+    eselect news read all >/dev/null 2>&1 || true; \
+    rm -rf /var/tmp/portage/* /var/cache/distfiles/*; \
+    echo "viper" > /etc/hostname; \
+    useradd -m -u 1000 -G portage,wheel -s /bin/bash agent; \
+    printf '\nif [ -f /usr/share/git/git-prompt.sh ]; then . /usr/share/git/git-prompt.sh; fi\nexport GIT_PS1_SHOWDIRTYSTATE=1\nexport GIT_PS1_SHOWUNTRACKEDFILES=1\nexport PS1="\\[\\033[01;35m\\][\\[\\033[1;38;2;0;255;127m\\]\\u\\[\\033[01;35m\\]@\\[\\033[1;38;2;0;255;127m\\]\\h\\[\\033[01;35m\\]]\\[\\033[00m\\] \\[\\033[01;34m\\]\\w\\[\\033[01;33m\\]\$(__git_ps1 \\" (%s)\\")\\n\\[\\033[01;35m\\]╰─❯ \\[\\033[1;38;2;0;255;127m\\]\\$\\[\\033[00m\\] "\n' \
+        >> /home/agent/.bashrc; \
+    printf '\nif [ -f /usr/share/git/git-prompt.sh ]; then . /usr/share/git/git-prompt.sh; fi\nexport GIT_PS1_SHOWDIRTYSTATE=1\nexport GIT_PS1_SHOWUNTRACKEDFILES=1\nexport PS1="\\[\\033[01;35m\\][\\[\\033[1;38;2;255;85;85m\\]\\u\\[\\033[01;35m\\]@\\[\\033[1;38;2;0;255;127m\\]\\h\\[\\033[01;35m\\]]\\[\\033[00m\\] \\[\\033[01;34m\\]\\w\\[\\033[01;33m\\]\$(__git_ps1 \\" (%s)\\")\\n\\[\\033[01;35m\\]╰─❯ \\[\\033[1;38;2;255;85;85m\\]\\$\\[\\033[00m\\] "\n' \
+        >> /root/.bashrc; \
+    mkdir -p /etc/sudoers.d; \
+    printf 'Defaults:agent !requiretty, setenv\nagent ALL=(root) NOPASSWD: /usr/bin/emerge, /usr/bin/ebuild, /usr/bin/pkgcheck, /usr/bin/pkgdev, /usr/bin/egencache, /usr/bin/eselect, /usr/bin/emaint, /usr/bin/etc-update, /usr/bin/dispatch-conf, /usr/bin/gcc-config\n' \
+        > /etc/sudoers.d/agent-portage; \
+    chmod 0440 /etc/sudoers.d/agent-portage; \
+    mkdir -p /etc/profile.d; \
+    printf 'export UTCP_SOCKET_PATH="${UTCP_SOCKET_PATH:-/home/agent/data/utcp-broker/utcp.sock}"\nexport UTCP_CONFIG_DIR="${UTCP_CONFIG_DIR:-/home/agent/data/utcp-client/config}"\nexport UTCP_CACHE_DIR="${UTCP_CACHE_DIR:-/home/agent/data/utcp-client/cache}"\nexport UTCP_STATE_DIR="${UTCP_STATE_DIR:-/home/agent/data/utcp-client/state}"\n' \
+        > /etc/profile.d/utcp-broker.sh; \
+    chmod 0644 /etc/profile.d/utcp-broker.sh; \
+    mkdir -p /usr/local/bin; \
+    printf '#!/bin/sh\n: "${UTCP_SOCKET_PATH:=/home/agent/data/utcp-broker/utcp.sock}"\n: "${UTCP_CONFIG_DIR:=/home/agent/data/utcp-client/config}"\n: "${UTCP_CACHE_DIR:=/home/agent/data/utcp-client/cache}"\n: "${UTCP_STATE_DIR:=/home/agent/data/utcp-client/state}"\nexport UTCP_SOCKET_PATH UTCP_CONFIG_DIR UTCP_CACHE_DIR UTCP_STATE_DIR\nexec /usr/bin/utcp "$@"\n' \
+        > /usr/local/bin/utcp; \
+    chmod 0755 /usr/local/bin/utcp; \
+    install -d -o agent -g agent -m 0755 \
+        /home/agent/ouroboros \
+        /home/agent/data \
+        /home/agent/.cargo \
+        /workspaces/projects \
+        /workspaces/subagent_worktrees \
+        /workspaces/Deliverables; \
+    su - agent -c "ouroboros --help >/dev/null && python3 -c 'import ouroboros.markdown_source as m, tree_sitter_language_pack as t; assert t.get_parser(\"markdown\") is not None'"
+
+ENV OUROBOROS_REPO_DIR=/home/agent/ouroboros \
+    OUROBOROS_DATA_DIR=/home/agent/data \
+    OUROBOROS_PID_FILE=/home/agent/data/ouroboros.pid \
+    OUROBOROS_SUBAGENT_PROJECTS_ROOT=/workspaces/projects \
+    OUROBOROS_SUBAGENT_WORKTREE_ROOT=/workspaces/subagent_worktrees \
+    OUROBOROS_DELIVERABLES_ROOT=/workspaces/Deliverables \
+    OUROBOROS_FILE_BROWSER_DEFAULT=/workspaces \
+    OUROBOROS_SERVER_HOST=0.0.0.0 \
+    OUROBOROS_SERVER_PORT=8765 \
+    PYTHONPATH=/home/agent/ouroboros \
+    PYTHONNOUSERSITE=1 \
+    PIP_USER=0 \
+    UTCP_SOCKET_PATH=/home/agent/data/utcp-broker/utcp.sock \
+    UTCP_CONFIG_DIR=/home/agent/data/utcp-client/config \
+    UTCP_CACHE_DIR=/home/agent/data/utcp-client/cache \
+    UTCP_STATE_DIR=/home/agent/data/utcp-client/state
+
+EXPOSE 8765
+USER agent
+WORKDIR /home/agent
+CMD ["sleep", "infinity"]

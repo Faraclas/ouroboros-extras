@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ouroboros-extras"
+version = "0.1.0"
+description = "Gentoo habitat management, CLI utilities, and local/remote MCP server for Ouroboros (Viper)."
+readme = "README.md"
+requires-python = ">=3.12"
+license = {text = "MIT"}
+authors = [
+    {name = "Faraclas", email = "10173012+Faraclas@users.noreply.github.com"},
+]
+urls = {Homepage = "https://github.com/Faraclas/ouroboros-extras"}
+dependencies = [
+    "websockets>=12.0",
+]
+
+[project.optional-dependencies]
+mcp = [
+    "mcp>=1.10",
+    "starlette>=0.37",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+ouroboros-chat = "ouroboros_extras.viper_chat:main"
+viper-chat = "ouroboros_extras.viper_chat:main"
+
+[tool.setuptools.packages.find]
+include = ["ouroboros_extras*"]
